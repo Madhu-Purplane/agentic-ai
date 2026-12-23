@@ -7,16 +7,17 @@ const ShopMateChatbot = () => {
     const historyRef = React.useRef([]);
 
     // 1. Define the API call handler
-    const fetchPolicyAnswer = async (params) => {
+    const fetchAgentAnswer = async (params) => {
         try {
             const userQuestion = params.userInput;
+            const priorHistory = [...historyRef.current];
 
             // Add user message to history
             historyRef.current.push({ role: 'user', content: userQuestion });
 
-            const response = await axios.post('http://localhost:3001/api/ai/ask-policy', {
-                question: userQuestion,
-                history: historyRef.current // Send full history
+            const response = await axios.post('http://localhost:3001/api/ai/agent', {
+                message: userQuestion,
+                history: priorHistory
             });
 
             const botAnswer = response.data.answer;
@@ -27,18 +28,18 @@ const ShopMateChatbot = () => {
             return botAnswer;
         } catch (error) {
             console.error("Chatbot API Error:", error);
-            return "I apologize, but I'm having trouble accessing the policy right now. Please try again later.";
+            return "I apologize, but I'm having trouble connecting right now. Please try again later.";
         }
     }
 
     // 2. Define the flow
     const flow = {
         start: {
-            message: "Hi! I'm your ShopMATE policy assistant. How can I help you with returns or refunds today?",
+            message: "Hi! I'm your ShopMATE assistant. Ask me about order statuses, products, or our refund policy!",
             path: "loop"
         },
         loop: {
-            message: fetchPolicyAnswer,
+            message: fetchAgentAnswer,
             path: "loop"
         }
     };
