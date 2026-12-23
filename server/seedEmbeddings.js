@@ -1,66 +1,120 @@
-require("dotenv").config();
-const { GoogleGenAI } = require("@google/genai");
+
+const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+
 const { Pinecone } = require("@pinecone-database/pinecone");
 const { MongoClient } = require("mongodb");
 
-const geminiApiKey = process.env.GEMINI_API_KEY;
-if (!geminiApiKey) {
-    console.error("CRITICAL ERROR: GEMINI_API_KEY is not defined in environment variables.");
+const {
+    PINECONE_API_KEY,
+    PINECONE_INDEX,
+    MONGO_URI
+} = process.env;
+
+if (!PINECONE_API_KEY || !PINECONE_INDEX || !MONGO_URI) {
+    throw new Error("Missing required environment variables");
 }
 
-const pineconeApiKey = process.env.PINECONE_API_KEY;
-if (!pineconeApiKey) {
-    console.error("CRITICAL ERROR: PINECONE_API_KEY is not defined in environment variables.");
-}
-
-const pineconeIndex = process.env.PINECONE_INDEX;
-if (!pineconeIndex) {
-    console.error("CRITICAL ERROR: PINECONE_INDEX is not defined in environment variables.");
-}
+const BATCH_SIZE = 96;
 
 async function main() {
+    const mongoClient = new MongoClient(MONGO_URI);
 
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-    const pinecone = new Pinecone({ apiKey: pineconeApiKey });
-    const index = pinecone.index(pineconeIndex);
+    try {
+        // 1. Connect to MongoDB
+        await mongoClient.connect();
 
-    // Get all the products from mongodb
-    const client = new MongoClient(process.env.MONGO_URI);
-    await client.connect();
-    const db = client.db("shopmate");
-    const getCollection = () => db.collection("products");
-    const products = await getCollection().find({}).toArray();
+        console.log("MongoDB connected");
 
-    const vectors = [];
-    // For each product, generate embedding
-    for (const product of products) {
-        const response = await ai.models.embedContent({
-            model: 'gemini-embedding-001',
-            contents: 'Product Name: ' + product.name + ', Product Description: ' + product.description
+        const db = mongoClient.db("shopmate");
+        const collection = db.collection("products");
+
+        // 2. Connect to Pinecone
+        const pinecone = new Pinecone({
+            apiKey: PINECONE_API_KEY
         });
 
-        console.log("Created embedding for product: " + product.name);
+        const index = pinecone.index({
+            name: PINECONE_INDEX,
+            namespace: "products"
+        });
 
-        // Push this vector to an array
-        const vector = {
-            id: product._id.toString(),
-            values: response.embeddings[0].values,
-            metadata: {
-                name: product.name,
-                description: product.description,
-                category: product.category,
-                price: product.price
+        console.log("Pinecone connected");
+
+        // 3. Fetch products from MongoDB
+        const cursor = collection.find({});
+
+        let batch = [];
+        let totalUploaded = 0;
+
+        // 4. Upload products in batches
+        async function uploadBatch(products) {
+
+            const documents = products.map(product => {
+
+                const name = product.name || "";
+                const description = product.description || "";
+                const category = product.category || "";
+
+                return {
+                    _id: product._id.toString(),
+
+                    // Full-text searchable field
+                    title: name,
+
+                    // Pinecone generates embeddings
+                    chunk_text: [
+                        `Product Name: ${name}`,
+                        `Description: ${description}`,
+                        `Category: ${category}`
+                    ].join(". "),
+
+                    // Additional metadata
+                    category,
+                    price: product.price ?? 0
+                };
+            });
+
+            await index.documents.upsert({
+                documents
+            });
+
+            totalUploaded += documents.length;
+
+            console.log(
+                `Uploaded ${totalUploaded} products`
+            );
+        }
+
+        for await (const product of cursor) {
+
+            batch.push(product);
+
+            if (batch.length === BATCH_SIZE) {
+                await uploadBatch(batch);
+                batch = [];
             }
-        };
-        vectors.push(vector);
+        }
+
+        // Upload remaining products
+        if (batch.length > 0) {
+            await uploadBatch(batch);
+        }
+
+        console.log("--------------------------------");
+        console.log("Product indexing completed");
+        console.log("Total products:", totalUploaded);
+        console.log("--------------------------------");
+
+    } catch (error) {
+
+        console.error("Indexing failed:", error);
+
+    } finally {
+
+        await mongoClient.close();
+        console.log("MongoDB connection closed");
     }
-
-    console.log("Total vectors generated: " + vectors.length);
-
-    // Upload to pinecone
-    await index.upsert(vectors);
-    console.log("Successfully uploaded embeddings to pinecone");
-    await client.close();
 }
 
 main();

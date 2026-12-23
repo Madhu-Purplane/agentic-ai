@@ -1,12 +1,15 @@
 const { getDB } = require('../config/db');
 const { ObjectId } = require('mongodb');
-const { generateProductDescription, generateProductDetailsFromImage, generateEmbedding } = require('../services/aiService');
+const { generateProductDescription, generateProductDetailsFromImage } = require('../services/aiService');
 const { Pinecone } = require("@pinecone-database/pinecone");
 
 const collectionName = 'products';
 const pinecone = new Pinecone({ apiKey: process.env.PINECONE_API_KEY });
 
-const index = pinecone.index(process.env.PINECONE_INDEX);
+const index = pinecone.index({
+    name: process.env.PINECONE_INDEX,
+    namespace: 'products'
+});
 
 // Helper to get collection
 const getCollection = () => getDB().collection(collectionName);
@@ -77,28 +80,22 @@ const createProduct = async (req, res) => {
         const createdProduct = await getCollection().findOne({ _id: result.insertedId });
 
         /*
-         * We need to create an embedding and upload it to pinecone whenever a new product is added
+         * Upsert the new product document to Pinecone (integrated embeddings)
          */
-        // Step 1: Create embed for this product
-        const embedding = await generateEmbedding('Product Name: ' + createdProduct.name + ', Product Description: ' + createdProduct.description);
-
-        console.log("Created embedding for product: " + createdProduct.name);
-
-        // Step 2: Upload to pinecone
-        // Push this vector to an array
-        const vector = {
-            id: createdProduct._id.toString(),
-            values: embedding,
-            metadata: {
-                name: createdProduct.name,
-                description: createdProduct.description,
-                category: createdProduct.category,
-                price: createdProduct.price
-            }
+        const document = {
+            _id: createdProduct._id.toString(),
+            title: createdProduct.name,
+            chunk_text: [
+                `Product Name: ${createdProduct.name}`,
+                `Description: ${createdProduct.description}`,
+                `Category: ${createdProduct.category}`
+            ].join('. '),
+            category: createdProduct.category,
+            price: createdProduct.price
         };
 
-        await index.upsert([vector]);
-        console.log("Successfully uploaded embedding of product: " + createdProduct.name + " to pinecone");
+        await index.documents.upsert({ documents: [document] });
+        console.log("Successfully uploaded document for product: " + createdProduct.name + " to pinecone");
 
         res.status(201).json(createdProduct);
     } catch (error) {
@@ -206,34 +203,40 @@ const semanticSearch = async (req, res) => {
             return res.status(400).json({ message: 'Search query is required' });
         }
 
-        // 1. Generate embedding for query
-        const vector = await generateEmbedding(q);
-
-        // 2. Query Pinecone
-        const searchResponse = await index.query({
-            vector: vector,
+        // 1. Search documents using Pinecone v10 Documents API
+        const searchResponse = await index.documents.search({
+            scoreBy: [
+                {
+                    type: 'embed',
+                    field: 'chunk_text',
+                    query: q
+                }
+            ],
             topK: 10,
-            includeMetadata: true
+            includeFields: ['title', 'chunk_text', 'category', 'price']
         });
 
-        // 3. Extract matches
+        // 2. Extract matches
         const matches = searchResponse.matches || [];
 
         if (matches.length === 0) {
             return res.json([]);
         }
 
-        // 4. Return results
+        // 3. Return results
         // Fetch full product details from MongoDB to ensure we have images etc.
-        const ids = matches.map(match => new ObjectId(match.id));
+        const ids = matches
+            .map(match => match._id)
+            .filter(id => ObjectId.isValid(id))
+            .map(id => new ObjectId(id));
         const products = await getCollection().find({ _id: { $in: ids } }).toArray();
 
         // Attach scores and maintain order
         const results = products.map(product => {
-            const match = matches.find(m => m.id === product._id.toString());
+            const match = matches.find(m => m._id === product._id.toString());
             return {
                 ...product,
-                score: match ? match.score : 0
+                score: match ? match._score : 0
             };
         }).sort((a, b) => b.score - a.score); // Re-sort by score
 
